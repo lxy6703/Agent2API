@@ -71,6 +71,46 @@ jobs:
           sudo ln -sf /opt/zig-linux-x86_64-${ZIG_VER}/zig /usr/local/bin/zig
           zig version
 
+      - name: 给 zig 内置 musl 打 DNS 补丁
+        run: |
+          # ── 为什么必须打这个补丁 ─────────────────────────────────────
+          # musl 的 getaddrinfo 只读编译期常量 "/etc/resolv.conf"。
+          # Android 上 /etc -> /system/etc 是只读分区，且**没有这个文件**；
+          # 读不到就退回 127.0.0.1:53 / ::1:53，而普通 App 绑不了 53
+          # （/proc/sys/net/ipv4/ip_unprivileged_port_start = 1024）。
+          # 结果：所有出网请求都报
+          #   failed to lookup address information: Try again
+          #
+          # 解法：把路径改成先读环境变量 AGENT2API_RESOLV_CONF，
+          # 没设才用默认。App 启动时把系统 DNS（ConnectivityManager 拿到的）
+          # 写进一个可写文件，再把环境变量指过去。
+          #
+          # 只动 musl，不碰 Agent2API 源码 —— 上游更新不用重新打补丁。
+          # 改完 zig 会因为它自己的构建缓存 key 变了而**重新编译 musl**，
+          # 不需要单独编 libc.a。
+          F=/opt/zig-linux-x86_64-0.13.0/lib/libc/musl/src/network/resolvconf.c
+          echo "=== 补丁前 ==="
+          sed -n '19,24p' "$F"
+          cp -v "$F" "$F.orig"
+          python3 - "$F" <<'PYEOF'
+          import sys, pathlib
+          p = pathlib.Path(sys.argv[1])
+          s = p.read_text()
+          old = '\tf = __fopen_rb_ca("/etc/resolv.conf", &_f, _buf, sizeof _buf);'
+          new = ('\t/* Agent2API patch: Android 上 /etc 只读且没有 resolv.conf，\n'
+                 '\t   静态 musl 读不到就退回 127.0.0.1:53（无人监听），\n'
+                 '\t   导致所有域名解析失败。改成优先读环境变量。 */\n'
+                 '\tconst char *rc = getenv("AGENT2API_RESOLV_CONF");\n'
+                 '\tf = __fopen_rb_ca(rc && *rc ? rc : "/etc/resolv.conf", &_f, _buf, sizeof _buf);')
+          if old not in s:
+              print("!! 没找到目标行"); sys.exit(1)
+          s = s.replace(old, new, 1)
+          p.write_text(s)
+          print("OK: 已打补丁")
+          PYEOF
+          echo "=== 补丁后 ==="
+          grep -n "AGENT2API_RESOLV_CONF" "$F"
+
       - name: 装 cargo-zigbuild
         run: |
           cargo install --locked cargo-zigbuild
@@ -206,3 +246,4 @@ jobs:
           name: agent2api-cdylib
           path: target/aarch64-unknown-linux-musl/release/*.so
           if-no-files-found: warn
+
