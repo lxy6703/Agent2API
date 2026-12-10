@@ -1,0 +1,20 @@
+name: probe
+on: workflow_dispatch
+jobs:
+  p:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 装 zig
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xz-utils curl
+          curl -sSL -o /tmp/zig.tar.xz "https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz"
+          sudo tar xJf /tmp/zig.tar.xz -C /opt
+      - name: 找 musl 源码
+        run: |
+          echo "=== zig lib 目录 ==="
+          ls /opt/zig-linux-x86_64-0.13.0/lib/ | head
+          echo "=== musl 相关 ==="
+          find /opt/zig-linux-x86_64-0.13.0/lib -maxdepth 4 -type d -name "musl*" | head
+          echo "=== makefile / 源码 ==="
+          find /opt/zig-linux-x86_64-0.13.0/lib -name "*.c" -path "*musl*" 2>/dev/null | head -5
