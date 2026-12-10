@@ -56,22 +56,25 @@ jobs:
         with:
           targets: aarch64-unknown-linux-musl
 
-      - name: 装 aarch64-musl 交叉工具链
+      - name: 装 zig（做 C 交叉编译器）
         run: |
+          # 为什么用 zig：它自带 musl libc 与各架构 crt 文件，一条命令就能
+          # 编译 aarch64-musl 的 C 代码。apt 里没有 aarch64 版 musl-gcc，
+          # musl.cc 又连不通；用 glibc 的 aarch64-linux-gnu-gcc 编 C 会在链接
+          # 阶段炸在 __memmove_chk / stat64 这些 glibc 专有符号上（实测）。
           sudo apt-get update
-          # musl.cc 在 GitHub runner 上连不通（实测 135 秒超时），改用 apt：
-          # gcc-aarch64-linux-gnu 提供 C 编译器，musl-dev:arm64 提供 libc.a。
-          # Rust 的 aarch64-unknown-linux-musl 自带 self-contained libc.a，
-          # 所以其实只需要一个能编译 C 的交叉 gcc（给 jemalloc / ring / sqlite 用）。
-          # 关键：libc6-dev-arm64-cross 提供 aarch64 的 bits/libc-header-start.h，
-          # 少了它 ring / jemalloc 编 C 代码会报 fatal error: bits/libc-header-start.h
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config \
-            gcc-aarch64-linux-gnu \
-            libc6-dev-arm64-cross
-          echo "=== 可用工具 ==="
-          aarch64-linux-gnu-gcc --version | head -1
-          ls /usr/aarch64-linux-gnu/include/bits/libc-header-start.h
+          sudo apt-get install -y --no-install-recommends xz-utils curl
+          ZIG_VER=0.13.0
+          curl -sSL -o /tmp/zig.tar.xz \
+            "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
+          sudo tar xJf /tmp/zig.tar.xz -C /opt
+          sudo ln -sf /opt/zig-linux-x86_64-${ZIG_VER}/zig /usr/local/bin/zig
+          zig version
+
+      - name: 装 cargo-zigbuild
+        run: |
+          cargo install --locked cargo-zigbuild
+          cargo zigbuild --version || true
 
       - name: 缓存 cargo
         uses: actions/cache@v4
@@ -83,28 +86,12 @@ jobs:
           key: ${{ runner.os }}-x86-aarch64-musl-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-x86-aarch64-musl-
 
-      - name: 配置链接器
-        run: |
-          mkdir -p .cargo
-          # 不用外部 musl 工具链：Rust 的 aarch64-unknown-linux-musl 自带
-          # self-contained libc.a + crt 文件，链接交给 rust-lld 即可。
-          # 外部 aarch64-linux-gnu-gcc 是 glibc 的，混用会把 glibc 符号链进来。
-          cat > .cargo/config.toml <<EOF
-          [target.aarch64-unknown-linux-musl]
-          linker = "rust-lld"
-          rustflags = ["-C", "target-feature=+crt-static", "-C", "linker-flavor=ld.lld"]
-          EOF
-          cat .cargo/config.toml
-
       - name: 编译（静态）
         working-directory: desktop-tauri/src-tauri/server
-        env:
-          # C 依赖（jemalloc / ring / sqlite）用交叉 gcc 编；它产出的 .o 由
-          # rust-lld 一起链进静态 musl 二进制
-          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
-          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
         run: |
-          cargo build --release --target aarch64-unknown-linux-musl -p agent2api-server 2>&1 | tail -50
+          # zigbuild 自动用 zig cc 编 C 依赖（jemalloc / ring / sqlite），
+          # 并链接到 musl 静态库上
+          cargo zigbuild --release --target aarch64-unknown-linux-musl -p agent2api-server 2>&1 | tail -50
           ls -lh ../../../target/aarch64-unknown-linux-musl/release/agent2api-server
 
       - name: 校验是静态 ELF
@@ -170,11 +157,19 @@ jobs:
         with:
           targets: aarch64-unknown-linux-musl
 
-      - name: 装 aarch64-musl 交叉工具链
+      - name: 装 zig
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sudo apt-get install -y --no-install-recommends xz-utils curl
+          ZIG_VER=0.13.0
+          curl -sSL -o /tmp/zig.tar.xz \
+            "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
+          sudo tar xJf /tmp/zig.tar.xz -C /opt
+          sudo ln -sf /opt/zig-linux-x86_64-${ZIG_VER}/zig /usr/local/bin/zig
+          zig version
+
+      - name: 装 cargo-zigbuild
+        run: cargo install --locked cargo-zigbuild
 
       - name: 缓存 cargo
         uses: actions/cache@v4
@@ -201,17 +196,8 @@ jobs:
 
       - name: 编译 .so
         working-directory: desktop-tauri/src-tauri/server
-        env:
-          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
-          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
         run: |
-          mkdir -p ../../../.cargo
-          cat > ../../../.cargo/config.toml <<EOF
-          [target.aarch64-unknown-linux-musl]
-          linker = "rust-lld"
-          rustflags = ["-C", "target-feature=+crt-static", "-C", "linker-flavor=ld.lld"]
-          EOF
-          cargo build --release --target aarch64-unknown-linux-musl -p agent2api-server --lib 2>&1 | tail -30
+          cargo zigbuild --release --target aarch64-unknown-linux-musl -p agent2api-server --lib 2>&1 | tail -30
           find ../../../target/aarch64-unknown-linux-musl/release -maxdepth 1 -name '*.so' -exec ls -lh {} \;
 
       - name: 上传 .so
