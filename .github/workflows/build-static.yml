@@ -91,8 +91,8 @@ jobs:
           F=/opt/zig-linux-x86_64-0.13.0/lib/libc/musl/src/network/resolvconf.c
           echo "=== 补丁前 ==="
           sed -n '19,24p' "$F"
-          cp -v "$F" "$F.orig"
-          python3 - "$F" <<'PYEOF'
+          sudo cp -v "$F" "$F.orig"
+          sudo python3 - "$F" <<'PYEOF'
           import sys, pathlib
           p = pathlib.Path(sys.argv[1])
           s = p.read_text()
