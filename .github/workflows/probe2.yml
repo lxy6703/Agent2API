@@ -1,0 +1,21 @@
+name: probe2
+on: workflow_dispatch
+jobs:
+  p:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 装 zig
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xz-utils curl
+          curl -sSL -o /tmp/zig.tar.xz "https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz"
+          sudo tar xJf /tmp/zig.tar.xz -C /opt
+      - name: 看 resolvconf.c
+        run: |
+          M=/opt/zig-linux-x86_64-0.13.0/lib/libc/musl
+          echo "=== 源码结构 ==="
+          ls $M | head
+          echo "=== resolvconf.c 是否存在 ==="
+          find $M -name "resolvconf.c" 2>/dev/null
+          echo "=== 内容 ==="
+          find $M -name "resolvconf.c" -exec grep -n "resolv.conf" {} \;
