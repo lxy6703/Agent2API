@@ -63,13 +63,15 @@ jobs:
           # gcc-aarch64-linux-gnu 提供 C 编译器，musl-dev:arm64 提供 libc.a。
           # Rust 的 aarch64-unknown-linux-musl 自带 self-contained libc.a，
           # 所以其实只需要一个能编译 C 的交叉 gcc（给 jemalloc / ring / sqlite 用）。
+          # 关键：libc6-dev-arm64-cross 提供 aarch64 的 bits/libc-header-start.h，
+          # 少了它 ring / jemalloc 编 C 代码会报 fatal error: bits/libc-header-start.h
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config \
             gcc-aarch64-linux-gnu \
-            musl-tools musl-dev
+            libc6-dev-arm64-cross
           echo "=== 可用工具 ==="
-          which aarch64-linux-gnu-gcc musl-gcc || true
           aarch64-linux-gnu-gcc --version | head -1
+          ls /usr/aarch64-linux-gnu/include/bits/libc-header-start.h
 
       - name: 缓存 cargo
         uses: actions/cache@v4
@@ -172,7 +174,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential gcc-aarch64-linux-gnu musl-tools musl-dev
+            build-essential gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: 缓存 cargo
         uses: actions/cache@v4
