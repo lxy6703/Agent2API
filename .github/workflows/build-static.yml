@@ -1,0 +1,216 @@
+name: build-static
+
+# 只做一件事：把 Agent2API 服务端编译成 **完全静态** 的 aarch64 二进制。
+#
+# ── 为什么只要静态 ────────────────────────────────────────────
+# 官方发的 agent2api-server-linux-arm64 是动态链接 glibc 的 PIE，放到 Android
+# 上必须自带一整套 glibc + proot 才能跑（App 进程的 seccomp 会把 glibc 的
+# 某些 syscall 直接 SIGSYS）。静态 musl 版没有动态依赖，能省掉一整层。
+#
+# ── 为什么在 x86 runner 上交叉编译 ────────────────────────────
+# ubuntu-24.04-arm 这种 ARM runner 对公开仓库的可用性不稳定，用 x86 runner +
+# aarch64-linux-musl 交叉工具链更可靠，也更快（x86 runner 池子大）。
+#
+# ── 触发方式 ─────────────────────────────────────────────────
+# 只有 workflow_dispatch（手动）。不响应 push / PR / tag / schedule，
+# 避免上游一提交就白烧 CI 分钟数。
+#
+# ── 产物 ─────────────────────────────────────────────────────
+#   agent2api-server-aarch64-musl          裸二进制（静态，直接可 exec）
+#   agent2api-server-aarch64-musl.tar.gz   内核 + ui/（给 App 内更新用）
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '可选：发布到哪个 tag（留空则只上传 artifact）'
+        required: false
+        default: ''
+      make_so:
+        description: '额外产出 libagent2api.so（cdylib，实验性）'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: aarch64-unknown-linux-musl
+  # 交叉工具链前缀
+  CROSS: aarch64-linux-musl
+
+jobs:
+  build:
+    name: static aarch64-musl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: 检出
+        uses: actions/checkout@v4
+
+      - name: 装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: 装 aarch64-musl 交叉工具链
+        run: |
+          sudo apt-get update
+          # gcc-aarch64-linux-gnu 提供 C 交叉编译器骨架；
+          # musl 那边用 musl.cc 的完整工具链（自带 libc.a、crt 文件）
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config curl xz-utils
+          curl -sSL -o /tmp/musl-cross.tgz \
+            "https://musl.cc/aarch64-linux-musl-cross.tgz"
+          sudo tar xzf /tmp/musl-cross.tgz -C /opt
+          ls /opt/aarch64-linux-musl-cross/bin/ | head
+          /opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc --version | head -1
+
+      - name: 缓存 cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-x86-aarch64-musl-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-x86-aarch64-musl-
+
+      - name: 配置链接器
+        run: |
+          TOOLCHAIN=/opt/aarch64-linux-musl-cross/bin
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<EOF
+          [target.aarch64-unknown-linux-musl]
+          linker = "${TOOLCHAIN}/aarch64-linux-musl-gcc"
+          rustflags = ["-C", "target-feature=+crt-static"]
+          EOF
+          cat .cargo/config.toml
+
+      - name: 编译（静态）
+        working-directory: desktop-tauri/src-tauri/server
+        env:
+          CC_aarch64_unknown_linux_musl: /opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc
+          AR_aarch64_unknown_linux_musl: /opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-ar
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: /opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc
+        run: |
+          cargo build --release --target aarch64-unknown-linux-musl -p agent2api-server 2>&1 | tail -50
+          ls -lh ../../../target/aarch64-unknown-linux-musl/release/agent2api-server
+
+      - name: 校验是静态 ELF
+        run: |
+          BIN=target/aarch64-unknown-linux-musl/release/agent2api-server
+          file "$BIN"
+          if readelf -l "$BIN" | grep -q INTERP; then
+            echo "::error::产物不是静态的，含 INTERP 段"
+            readelf -l "$BIN" | grep INTERP
+            exit 1
+          fi
+          echo "OK: 无 INTERP，纯静态"
+          readelf -d "$BIN" 2>/dev/null | head -5 || echo "（无动态段，符合预期）"
+
+      - name: 打包（内核 + ui）
+        run: |
+          BIN=target/aarch64-unknown-linux-musl/release/agent2api-server
+          rm -rf dist && mkdir -p dist/pkg
+          cp "$BIN" dist/pkg/agent2api-server
+          chmod 755 dist/pkg/agent2api-server
+          # ui/ 在仓库根；服务端靠 AGENT2API_UI_DIR 或可执行文件旁的 ui/ 找它
+          if [ -d ui ]; then cp -r ui dist/pkg/ui; fi
+          cp dist/pkg/agent2api-server dist/agent2api-server-aarch64-musl
+          tar czf dist/agent2api-server-aarch64-musl.tar.gz -C dist/pkg .
+          ls -lh dist/
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent2api-static-musl
+          path: |
+            dist/agent2api-server-aarch64-musl
+            dist/agent2api-server-aarch64-musl.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布到 Release（可选）
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "$TAG" --notes "静态 musl 构建（aarch64）"
+          gh release upload "$TAG" \
+            dist/agent2api-server-aarch64-musl \
+            dist/agent2api-server-aarch64-musl.tar.gz \
+            --clobber
+
+  # ── 可选：产出 cdylib（.so）────────────────────────────────────
+  build-so:
+    name: cdylib aarch64-musl (.so)
+    if: inputs.make_so
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: 检出
+        uses: actions/checkout@v4
+
+      - name: 装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: 装 aarch64-musl 交叉工具链
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential curl xz-utils
+          curl -sSL -o /tmp/musl-cross.tgz "https://musl.cc/aarch64-linux-musl-cross.tgz"
+          sudo tar xzf /tmp/musl-cross.tgz -C /opt
+
+      - name: 缓存 cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-x86-aarch64-musl-so-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-x86-aarch64-musl-so-
+
+      - name: 改成 cdylib
+        working-directory: desktop-tauri/src-tauri/server
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('Cargo.toml')
+          t = p.read_text()
+          if 'crate-type' not in t:
+              t = t.replace('[lib]', '[lib]\ncrate-type = ["cdylib", "rlib"]', 1)
+              p.write_text(t)
+          print([l for l in t.split('\n') if 'crate-type' in l])
+          PY
+
+      - name: 编译 .so
+        working-directory: desktop-tauri/src-tauri/server
+        env:
+          CC_aarch64_unknown_linux_musl: /opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc
+          AR_aarch64_unknown_linux_musl: /opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-ar
+        run: |
+          TOOLCHAIN=/opt/aarch64-linux-musl-cross/bin
+          mkdir -p ../../../.cargo
+          cat > ../../../.cargo/config.toml <<EOF
+          [target.aarch64-unknown-linux-musl]
+          linker = "${TOOLCHAIN}/aarch64-linux-musl-gcc"
+          rustflags = ["-C", "target-feature=+crt-static"]
+          EOF
+          cargo build --release --target aarch64-unknown-linux-musl -p agent2api-server --lib 2>&1 | tail -30
+          find ../../../target/aarch64-unknown-linux-musl/release -maxdepth 1 -name '*.so' -exec ls -lh {} \;
+
+      - name: 上传 .so
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent2api-cdylib
+          path: target/aarch64-unknown-linux-musl/release/*.so
+          if-no-files-found: warn
